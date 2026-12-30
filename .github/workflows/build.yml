@@ -98,3 +98,36 @@ jobs:
         with:
           name: ui-test-report
           path: app/build/reports/androidTests/
+
+  upgrade-test:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Mailroom-apk
+      - run: |
+          curl -sSfLo old.apk https://github.com/${{ github.repository }}/releases/download/v0.1.31/Mailroom.apk
+          cat > up.sh <<'X'
+          set -ex
+          P=com.akrishna87.mail
+          adb install old.apk
+          adb shell am start -W -n $P/.MainActivity; sleep 8
+          adb shell dumpsys package $P | grep -E 'versionName|firstInstall'
+          adb install -r Mailroom.apk
+          adb logcat -c
+          adb shell am start -W -n $P/.MainActivity; sleep 10
+          adb shell dumpsys package $P | grep -E 'versionName|firstInstall|lastUpdate'
+          adb shell pidof $P
+          ! adb logcat -d | grep -A15 'FATAL EXCEPTION'
+          X
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          arch: x86_64
+          target: google_apis
+          script: bash up.sh
