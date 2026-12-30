@@ -76,7 +76,7 @@ object MailSync {
         val cache = MailCache(context)
         // Snoozed mail that is due comes back first, so it is in the list below.
         runCatching { Snoozes.returnDue(context, store, mail, account) }
-        val page = mail.messages(account, "INBOX", 1)
+        val page = mail.messages(account, "INBOX")
         val saved = withContext(Dispatchers.IO) { cache.loadList("INBOX").associateBy { it.uid } }
         var list = page.messages.map { it.copy(preview = saved[it.uid]?.preview) }
 

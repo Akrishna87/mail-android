@@ -94,6 +94,8 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxDefaults
+import androidx.compose.material3.SwipeToDismissBoxState
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -101,7 +103,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberDrawerState
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -129,6 +130,7 @@ import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
@@ -195,7 +197,8 @@ fun MailApp(vm: MailViewModel) {
 private fun SetupScreen(vm: MailViewModel, snackbar: SnackbarHostState) {
     var name by rememberSaveable { mutableStateOf("") }
     var email by rememberSaveable { mutableStateOf("") }
-    var password by rememberSaveable { mutableStateOf("") }
+    // Not rememberSaveable: that would hand the password to Android unencrypted when the app is in the background.
+    var password by remember { mutableStateOf("") }
     val uri = LocalUriHandler.current
 
     Scaffold(
@@ -606,7 +609,7 @@ private fun AccountDialog(vm: MailViewModel, onDismiss: () -> Unit) {
         AlertDialog(
             onDismissRequest = { confirmSignOut = false },
             title = { Text("Sign out?") },
-            text = { Text("This removes the account and its saved mail from this phone.") },
+            text = { Text("This removes the account and its saved mail from this phone. Emails still snoozed stay in \u201C${MailService.SNOOZED_FOLDER}\u201D in Gmail.") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmSignOut = false
@@ -733,13 +736,27 @@ private fun folderLabel(f: MailFolder): String = if (f.fullName == MailService.S
 @Composable
 internal fun SwipeableRow(vm: MailViewModel, m: MessageSummary) {
     val archive = vm.canArchive
-    val state = rememberSwipeToDismissBoxState(
-        confirmValueChange = { value ->
-            if (value == SwipeToDismissBoxValue.Settled) return@rememberSwipeToDismissBoxState false
-            if (archive) vm.archive(m.uid) else vm.delete(m.uid)
-            true
-        },
-    )
+    val density = LocalDensity.current
+    val threshold = SwipeToDismissBoxDefaults.positionalThreshold
+    // Not rememberSwipeToDismissBoxState: that keeps the swiped-away state, so Undo brought back a blank row.
+    val state = remember {
+        SwipeToDismissBoxState(
+            SwipeToDismissBoxValue.Settled,
+            density,
+            confirmValueChange = { value ->
+                // Ask canArchive at swipe time: this is kept from the first showing, when folders may
+                // not be loaded yet, and swiping then deleted instead of archiving.
+                when {
+                    value == SwipeToDismissBoxValue.Settled -> false
+                    else -> {
+                        if (vm.canArchive) vm.archive(m.uid) else vm.delete(m.uid)
+                        true
+                    }
+                }
+            },
+            positionalThreshold = threshold,
+        )
+    }
     val selecting = vm.selection.isNotEmpty()
     SwipeToDismissBox(
         state = state,
@@ -1383,7 +1400,7 @@ private fun SenderHeader(
     var expanded by remember(m.uid) { mutableStateOf(false) }
     val soft = MaterialTheme.colorScheme.onSurfaceVariant
     val recipients = (m.to + m.cc).joinToString(", ") {
-        if (me.isNotEmpty() && it.contains(me, ignoreCase = true)) "me" else displayName(it)
+        if (isAddress(it, me)) "me" else displayName(it)
     }
     Column(Modifier.padding(start = 16.dp, end = 4.dp, top = 12.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1496,7 +1513,11 @@ private fun EmailBody(m: MessageDetail, onScrolled: (Boolean) -> Unit) {
                 setOnScrollChangeListener { _, _, y, _, _ -> onScrolled(y > 0) }
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, request.url)) }
+                        // Only a tap opens a link: an email could otherwise redirect to a web page by itself.
+                        if (request.hasGesture()) {
+                            val link = Intent(Intent.ACTION_VIEW, request.url).addCategory(Intent.CATEGORY_BROWSABLE)
+                            runCatching { context.startActivity(link) }
+                        }
                         return true
                     }
                 }
@@ -1518,6 +1539,7 @@ private fun emailDocument(m: MessageDetail, dark: Boolean): String {
         "body{background:#ffffff;color:#1f1f1f} a{color:#0b57d0}"
     }
     return """<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width">
 <style>
 body{margin:0;padding:12px 16px 24px;font-family:Roboto,sans-serif;font-size:15px;line-height:1.5;overflow-wrap:break-word}
@@ -1530,12 +1552,20 @@ td,th{min-width:0 !important;height:auto !important}
 </style></head><body>$content</body></html>"""
 }
 
-private val urlPattern = Regex("""https?://[^\s<>"]+""")
+// Ends before punctuation, so "(see https://example.com)." links to the right page.
+private val urlPattern = Regex("""https?://[^\s<>"]*[^\s<>"'.,;:!?)\]]""")
 
-private fun plainTextToHtml(text: String): String {
-    val escaped = TextUtils.htmlEncode(text)
-    val linked = urlPattern.replace(escaped) { """<a href="${it.value}">${it.value}</a>""" }
-    return """<div class="plain">$linked</div>"""
+internal fun plainTextToHtml(text: String): String {
+    val html = StringBuilder()
+    var done = 0
+    // Find links before escaping: afterwards "<https://example.com>" would link to "https://example.com>".
+    for (link in urlPattern.findAll(text)) {
+        val url = TextUtils.htmlEncode(link.value)
+        html.append(TextUtils.htmlEncode(text.substring(done, link.range.first))).append("""<a href="$url">$url</a>""")
+        done = link.range.last + 1
+    }
+    html.append(TextUtils.htmlEncode(text.substring(done)))
+    return """<div class="plain">$html</div>"""
 }
 
 /** A gradient circle with the sender's first letter. */

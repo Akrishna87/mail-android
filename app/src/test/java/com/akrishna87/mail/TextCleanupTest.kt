@@ -41,6 +41,11 @@ class TextCleanupTest {
         assertEquals(text, cleanPreview(text))
     }
 
+    @Test(timeout = 5000)
+    fun hostileTextDoesNotFreezeThePreview() {
+        cleanPreview("a".repeat(80) + "{" + ":".repeat(100_000))
+    }
+
     @Test
     fun detectsCommonMarkup() {
         assertTrue(looksLikeHtml("<div class=\"x\">hi</div>"))

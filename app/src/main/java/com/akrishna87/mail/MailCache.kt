@@ -107,6 +107,7 @@ class MailCache(context: Context) {
                 val a = atts.getJSONObject(i)
                 ReceivedAttachment(a.getInt("index"), a.getString("name"), a.getInt("size"), a.getString("mimeType"))
             },
+            replyTo = o.optString("replyTo"),
         )
     }.getOrNull()
 
@@ -121,7 +122,7 @@ class MailCache(context: Context) {
             .put("subject", m.subject).put("date", m.date?.time ?: 0)
             .put("html", m.html ?: JSONObject.NULL).put("text", m.text)
             .put("messageId", m.messageId ?: "").put("references", m.references ?: "")
-            .put("attachments", atts)
+            .put("attachments", atts).put("replyTo", m.replyTo)
         write(messageFile(folder, m.uid), o.toString())
         prune()
     }

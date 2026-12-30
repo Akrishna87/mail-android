@@ -45,7 +45,13 @@ class PushService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // The "special use" type exists from Android 14; earlier versions need no type.
         val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, statusNotification(), type)
+        try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, statusNotification(), type)
+        } catch (e: IllegalStateException) {
+            // Android restarted the service but doesn't allow it to run now; the periodic check takes over.
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (store.load() == null || store.syncMode != SyncMode.PUSH) {
             stopSelf()
             return START_NOT_STICKY

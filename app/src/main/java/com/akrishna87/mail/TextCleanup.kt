@@ -22,6 +22,6 @@ fun cleanPreview(text: String): String {
 }
 
 private const val OBJECT_REPLACEMENT = "\uFFFC"
-private val CSS_RULE = Regex("""[\w\s.#:,>*\[\]="'-]{0,80}\{[^{}]*:[^{}]*\}""")
+private val CSS_RULE = Regex("""[\w\s.#:,>*\[\]="'-]{0,80}\{[^{}:]*:[^{}]*\}""")
 private val SEPARATOR = Regex("""([*=_~#-])\1{3,}""")
 private val HTML_TAG = Regex("(?i)<(html|head|body|div|p|br|table|span|a)[\\s>/]")

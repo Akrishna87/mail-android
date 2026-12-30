@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.text.format.DateUtils
+import android.webkit.MimeTypeMap
 import androidx.annotation.VisibleForTesting
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -15,6 +16,7 @@ import androidx.lifecycle.viewModelScope
 import com.sun.mail.util.MailConnectException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -39,7 +41,7 @@ data class OpenFile(val uri: Uri, val mimeType: String)
 /** An archive or delete waiting out its Undo snackbar; [id] tells repeats of the same text apart. */
 data class UndoOffer(val text: String, val id: Long)
 
-private class PendingChange(val run: suspend () -> Unit, val restore: () -> Unit)
+private class PendingChange(val uids: Set<Long>, val run: suspend () -> Unit, val restore: () -> Unit)
 
 class MailViewModel(app: Application) : AndroidViewModel(app) {
     private val store = AccountStore(app)
@@ -255,9 +257,23 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
 
     fun signOut() {
         prefetchJob?.cancel()
+        commitPendingChange()
         store.clear()
         MailSync.apply(getApplication()) // No account any more: stops push and background checks.
-        Thread { cache.clear() }.start()
+        NotificationManagerCompat.from(getApplication()).cancelAll()
+        Thread {
+            cache.clear()
+            attachmentsDir.deleteRecursively()
+        }.start()
+        // Nothing of this account may show up, or be saved again, under the next one.
+        clearSelection()
+        searchQuery = null
+        searchFolder = null
+        searchUids = emptyList()
+        recentSearches = emptyList()
+        knownSenders = emptyList()
+        openLog = emptyList()
+        opening = null
         account = null
         folders = emptyList()
         messages = emptyList()
@@ -343,7 +359,7 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
         searchUids = uids
         val first = mail.summaries(a, inFolder, uids.take(MailService.PAGE_SIZE))
         if (searchQuery != q) return
-        messages = first
+        messages = first.withoutPending()
         hasMore = uids.size > first.size
     }
 
@@ -415,9 +431,12 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadMore() = launchTask {
         if (searchQuery != null) return@launchTask loadMoreSearchResults()
-        page += 1
         loadMessages(reset = false)
     }
+
+    /** Leaves out emails whose archive or delete is still waiting for Undo; the server still lists them. */
+    private fun List<MessageSummary>.withoutPending(): List<MessageSummary> =
+        pendingChange?.let { p -> filterNot { it.uid in p.uids } } ?: this
 
     private suspend fun loadFolders() {
         val a = account ?: return
@@ -432,16 +451,18 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
         val cat = if (f == "INBOX") category else null
         val unread = unreadOnly
         var fellBack = false
-        if (reset) page = 1
+        // Kept only once the page is in: after a failed load, the next try must not skip it.
+        val wanted = if (reset) 1 else page + 1
+        val loaded = if (reset) emptyList() else messages.map { it.uid }
         val result = if (cat != null || unread) {
             try {
                 // A Gmail tab and the Unread filter are searches; their UIDs are fetched once and shown in pages.
                 if (reset || listUids.isEmpty()) listUids = mail.listUids(a, f, cat, unread)
-                val pageUids = listUids.drop((page - 1) * MailService.PAGE_SIZE).take(MailService.PAGE_SIZE)
+                val pageUids = listUids.drop((wanted - 1) * MailService.PAGE_SIZE).take(MailService.PAGE_SIZE)
                 val rows = mail.summaries(a, f, pageUids)
                 // The search found these emails; say so if some couldn't be loaded rather than hide them.
                 if (rows.size < pageUids.size) notice = "${pageUids.size - rows.size} emails here couldn't be loaded. Pull down to retry."
-                Page(rows, listUids.size > page * MailService.PAGE_SIZE)
+                Page(rows, listUids.size > wanted * MailService.PAGE_SIZE)
             } catch (e: MessagingException) {
                 if (cat == null) throw e
                 // Rather than an empty screen, show the whole inbox and say why the tab didn't load.
@@ -449,18 +470,20 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
                 category = null
                 unreadOnly = false
                 fellBack = true
-                mail.messages(a, f, page)
+                mail.messages(a, f)
             }
         } else {
-            mail.messages(a, f, page)
+            mail.messages(a, f, loaded)
         }
-        val stillShowing = f == folder && (fellBack || (cat == (if (f == "INBOX") category else null) && unread == unreadOnly))
+        // Also not over search results: a tap would then open or delete a different email.
+        val stillShowing = searchQuery == null && f == folder && (fellBack || (cat == (if (f == "INBOX") category else null) && unread == unreadOnly))
         if (!stillShowing) return
+        page = if (fellBack) 1 else wanted
         // Keep previews of messages that were already downloaded.
         val previews = messages.associate { it.uid to it.preview }
-        val fresh = result.messages.map { it.copy(preview = previews[it.uid]) }
+        val fresh = result.messages.withoutPending().map { it.copy(preview = previews[it.uid]) }
         // New mail shifts the pages, so the next page can repeat a message.
-        messages = if (reset) fresh else (messages + fresh).distinctBy { it.uid }
+        messages = if (reset || fellBack) fresh else (messages + fresh).distinctBy { it.uid }
         messagesKey = listKey(f)
         serverKey = messagesKey
         hasMore = result.hasMore
@@ -607,7 +630,6 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
     fun jumpToFirstUnread(onFound: (Int) -> Unit) = launchTask {
         var pages = 0
         while (messages.none { !it.seen } && hasMore && pages < MAX_JUMP_PAGES) {
-            page += 1
             pages += 1
             loadMessages(reset = false)
         }
@@ -627,8 +649,9 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
         val a = account ?: return
         val f = activeFolder
         val before = messages
+        val list = shownList()
         messages = messages.map { if (it.uid in uids) it.copy(flagged = on) else it }
-        launchTask(onError = { if (activeFolder == f) messages = before }) {
+        launchTask(onError = { if (shownList() == list) messages = before }) {
             mail.setFlag(a, f, uids, "\\Flagged", on)
             persistList(f)
         }
@@ -662,6 +685,11 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     @VisibleForTesting
+    internal fun showAccountForTest(a: Account) {
+        account = a
+    }
+
+    @VisibleForTesting
     internal fun showFoldersForTest(list: List<MailFolder>) {
         folders = list
     }
@@ -680,16 +708,20 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
         clearSelection()
     }
 
+    private val attachmentsDir: File get() = File(getApplication<Application>().cacheDir, "attachments")
+
     fun openAttachment(m: MessageDetail, attachment: ReceivedAttachment) {
         val a = account ?: return
         val f = activeFolder
         notice = "Opening ${attachment.name}…"
         launchTask {
             val app = getApplication<Application>()
-            val dir = File(app.cacheDir, "attachments/${m.uid}")
-            val file = mail.saveAttachment(a, f, m.uid, attachment.index, dir)
+            val file = mail.saveAttachment(a, f, m.uid, attachment, File(attachmentsDir, m.uid.toString()))
             val uri = FileProvider.getUriForFile(app, "${app.packageName}.files", file)
-            openFile = OpenFile(uri, attachment.mimeType)
+            // Many senders label every file "octet-stream", which no app opens; go by the extension then.
+            val type = attachment.mimeType.trim().lowercase()
+            val byName = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())
+            openFile = OpenFile(uri, if (type == "application/octet-stream") byName ?: type else type)
         }
     }
 
@@ -770,6 +802,9 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
         stage(uids, "Deleted") { mail.delete(a, f, uids) }
     }
 
+    /** Identifies the list on screen, so an undone or failed change isn't put back into another one. */
+    private fun shownList() = Triple(activeFolder, messagesKey, searchQuery)
+
     /**
      * Removes the message from the list right away and offers Undo, like Gmail. The server change
      * runs when the snackbar times out, another change replaces it, or the app leaves the screen.
@@ -779,16 +814,18 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
         commitPendingChange()
         val f = activeFolder
         val before = messages
+        val list = shownList()
         messages = messages.filterNot { it.uid in uids }
         selection = selection - uids.toSet()
         uids.forEach { MailSync.cancelNotification(getApplication(), it) }
         if (screen is Screen.Reader) screen = listScreen()
         pendingChange = PendingChange(
+            uids = uids.toSet(),
             run = {
                 change()
                 persistList(f)
             },
-            restore = { if (activeFolder == f) messages = before },
+            restore = { if (shownList() == list) messages = before },
         )
         // "Archived" for one; "3 archived", "3 snoozed until Sat 8:00 AM" for several.
         val shown = if (uids.size == 1) text else "${uids.size} ${text.replaceFirstChar { it.lowercase() }}"
@@ -805,7 +842,8 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
         val change = pendingChange ?: return
         pendingChange = null
         undoOffer = null
-        launchTask(onError = change.restore) { change.run() }
+        // Finishes even if the app is closed right after.
+        launchTask(onError = change.restore) { withContext(NonCancellable) { change.run() } }
     }
 
     fun openSettings() {
@@ -839,16 +877,15 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
 
     fun reply(m: MessageDetail, all: Boolean) {
         val me = account?.email.orEmpty()
+        val to = m.replyTo.ifEmpty { m.fromAddress }
         val cc = if (all) {
-            (m.to + m.cc).filterNot { addr ->
-                listOf(me, m.fromAddress).any { it.isNotEmpty() && addr.contains(it, ignoreCase = true) }
-            }
+            (m.to + m.cc).filterNot { addr -> (to.split(", ") + me).any { isAddress(addr, it) } }
         } else {
             emptyList()
         }
         compose(
             Draft(
-                to = m.fromAddress,
+                to = to,
                 cc = cc.joinToString(", "),
                 subject = if (m.subject.startsWith("Re:", ignoreCase = true)) m.subject else "Re: ${m.subject}",
                 body = "\n\nOn ${formatDate(m)}, ${m.from} wrote:\n" + m.text.lines().joinToString("\n") { "> $it" },

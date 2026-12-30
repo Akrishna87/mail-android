@@ -69,6 +69,8 @@ data class MessageDetail(
     val messageId: String?,
     val references: String?,
     val attachments: List<ReceivedAttachment> = emptyList(),
+    /** Where the sender wants replies (Reply-To), when that isn't [fromAddress]. */
+    val replyTo: String = "",
 ) {
     /** One-line preview for the message list. */
     val preview: String get() = cleanPreview(text)
@@ -113,6 +115,8 @@ class MailService(private val context: Context) {
         p["mail.smtp.auth"] = "true"
         p["mail.smtp.ssl.checkserveridentity"] = "true"
         p["mail.smtp.ssl.enable"] = "true"
+        // Show emails with a malformed From or To instead of failing to open them.
+        p["mail.mime.address.strict"] = "false"
         return Session.getInstance(p).apply {
             debugOut = PrintStream(trace, true)
             debug = true
@@ -279,12 +283,17 @@ class MailService(private val context: Context) {
             .sortedWith(compareBy({ ROLE_ORDER.indexOf(it.role).let { i -> if (i < 0) ROLE_ORDER.size else i } }, { it.fullName.lowercase() }))
     }
 
-    suspend fun messages(account: Account, folderName: String, page: Int): Page = imap(account) { s ->
+    /**
+     * The newest messages of a folder, or with [loaded] the ones just older than those. Counting back
+     * from the end instead would skip emails once some of the loaded ones are archived or deleted.
+     */
+    suspend fun messages(account: Account, folderName: String, loaded: List<Long> = emptyList()): Page = imap(account) { s ->
         val wasOpen = openFolder?.let { it.fullName == folderName && it.isOpen } == true
         val f = selected(s, folderName)
         // A folder that stayed open learns about new mail on the next command.
-        if (wasOpen && page == 1) f.doCommand { it.noop(); null }
-        val end = f.messageCount - (page - 1) * PAGE_SIZE
+        if (wasOpen && loaded.isEmpty()) f.doCommand { it.noop(); null }
+        val oldest = if (loaded.isEmpty()) null else byUid(f, loaded).minOfOrNull { it.messageNumber }
+        val end = oldest?.minus(1) ?: f.messageCount
         if (end < 1) return@imap Page(emptyList(), false)
         val start = maxOf(1, end - PAGE_SIZE + 1)
         val msgs = f.getMessages(start, end)
@@ -403,7 +412,14 @@ class MailService(private val context: Context) {
             val downloaded = System.currentTimeMillis()
             timing?.downloadMs = downloaded - start
             val session = connectionSession!!
-            raw.mapValues { (uid, bytes) -> parse(uid, MimeMessage(session, bytes.inputStream())) }
+            raw.mapNotNull { (uid, bytes) ->
+                try {
+                    uid to parse(uid, MimeMessage(session, bytes.inputStream()))
+                } catch (e: Exception) {
+                    // One unreadable email must not stop the others from downloading.
+                    if (uids.size == 1) throw e else null
+                }
+            }.toMap()
                 .also { timing?.parseMs = System.currentTimeMillis() - downloaded }
         }
 
@@ -420,15 +436,19 @@ class MailService(private val context: Context) {
         Unit
     }
 
-    /** Saves attachment [index] of a message into [dir] and returns the file. */
-    suspend fun saveAttachment(account: Account, folderName: String, uid: Long, index: Int, dir: File): File =
+    /** Saves an attachment of a message into [dir] and returns the file. */
+    suspend fun saveAttachment(account: Account, folderName: String, uid: Long, attachment: ReceivedAttachment, dir: File): File =
         imap(account) { s ->
             val bytes = fetchRaw(selected(s, folderName), listOf(uid))[uid]
                 ?: throw MessagingException("This message no longer exists")
-            val part = attachmentParts(MimeMessage(connectionSession!!, bytes.inputStream())).getOrNull(index)
+            val parts = attachmentParts(MimeMessage(connectionSession!!, bytes.inputStream()))
+            // The name check covers emails saved by an older version, which listed fewer attachments.
+            val named = parts.filterIndexed { i, p -> attachmentName(p, i) == attachment.name }
+            val part = parts.getOrNull(attachment.index)?.takeIf { it in named } ?: named.firstOrNull()
                 ?: throw MessagingException("Attachment not found")
             dir.mkdirs()
-            val name = (decodedFileName(part) ?: "attachment-${index + 1}").replace(Regex("[/\\\\:*?\"<>|]"), "_")
+            // Android allows 255 bytes in a file name; keep the end, which has the extension.
+            val name = attachment.name.replace(Regex("[/\\\\:*?\"<>|]"), "_").takeLast(80)
             File(dir, name).also { file -> part.inputStream.use { input -> file.outputStream().use { input.copyTo(it) } } }
         }
 
@@ -457,7 +477,7 @@ class MailService(private val context: Context) {
             msg.setRecipients(Message.RecipientType.TO, parseAddresses(draft.to))
             if (draft.cc.isNotBlank()) msg.setRecipients(Message.RecipientType.CC, parseAddresses(draft.cc))
             if (draft.bcc.isNotBlank()) msg.setRecipients(Message.RecipientType.BCC, parseAddresses(draft.bcc))
-            msg.setSubject(draft.subject, "UTF-8")
+            msg.setSubject(singleLine(draft.subject), "UTF-8")
             if (draft.attachments.isEmpty()) {
                 msg.setText(draft.body, "UTF-8")
             } else {
@@ -492,7 +512,7 @@ class MailService(private val context: Context) {
             move(s, f, msgs, trash)
         } else {
             f.setFlags(msgs, Flags(Flags.Flag.DELETED), true)
-            f.expunge()
+            f.expunge(msgs) // Only these, not everything another app marked as deleted.
         }
     }
 
@@ -552,7 +572,7 @@ class MailService(private val context: Context) {
         } else {
             from.copyMessages(msgs, to)
             from.setFlags(msgs, Flags(Flags.Flag.DELETED), true)
-            from.expunge()
+            from.expunge(msgs)
         }
     }
 
@@ -597,8 +617,9 @@ class MailService(private val context: Context) {
             messageId = m.getHeader("Message-ID")?.firstOrNull(),
             references = m.getHeader("References")?.firstOrNull(),
             attachments = attachmentParts(m).mapIndexed { i, p ->
-                ReceivedAttachment(i, decodedFileName(p) ?: "attachment-${i + 1}", p.size, p.contentType.substringBefore(';'))
+                ReceivedAttachment(i, attachmentName(p, i), p.size, p.contentType.substringBefore(';').trim().lowercase())
             },
+            replyTo = m.replyTo.orEmpty().filterIsInstance<InternetAddress>().mapNotNull { it.address }.joinToString(", "),
         )
     }
 
@@ -636,13 +657,15 @@ class MailService(private val context: Context) {
 
     private fun isAttachment(part: Part): Boolean =
         Part.ATTACHMENT.equals(part.disposition, ignoreCase = true) ||
-            (part.fileName != null && !part.isMimeType("text/*") && !(part is MimeBodyPart && part.contentID != null))
+            (part.fileName != null && !part.isMimeType("text/*") && !isInlineImage(part))
+
+    private fun isInlineImage(part: Part): Boolean =
+        part.isMimeType("image/*") && part is MimeBodyPart && part.contentID != null
+
+    private fun attachmentName(part: Part, index: Int): String = decodedFileName(part) ?: "attachment-${index + 1}"
 
     private fun decodedFileName(part: Part): String? =
         part.fileName?.let { runCatching { MimeUtility.decodeText(it) }.getOrDefault(it) }
-
-    private fun textOf(part: Part): String =
-        (part.content as? String) ?: part.inputStream.bufferedReader().use { it.readText() }
 
     private fun htmlToText(html: String): String =
         HtmlCompat.fromHtml(
@@ -686,9 +709,6 @@ class MailService(private val context: Context) {
 
     private fun addresses(list: Array<Address>?): List<String> =
         list.orEmpty().map { (it as? InternetAddress)?.toUnicodeString() ?: it.toString() }
-
-    private fun parseAddresses(value: String): Array<InternetAddress> =
-        InternetAddress.parse(value.replace(';', ','), false)
 
     companion object {
         const val PAGE_SIZE = 50

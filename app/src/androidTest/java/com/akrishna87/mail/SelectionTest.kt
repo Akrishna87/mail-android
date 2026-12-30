@@ -13,6 +13,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
@@ -101,6 +102,34 @@ class SelectionTest {
         compose.onAllNodesWithText("S")[0].performClick()
 
         compose.runOnIdle { assertEquals(setOf(1L), vm.selection) }
+    }
+
+    @Test
+    fun swipeArchivesOnceFoldersLoadAndUndoBringsTheRowBack() {
+        // The folders arrive after the rows are on screen, as after signing in.
+        compose.runOnIdle {
+            vm.showFoldersForTest(
+                listOf(MailFolder("INBOX", "INBOX", "inbox", 0), MailFolder("[Gmail]/All Mail", "All Mail", "all", 0)),
+            )
+        }
+        compose.runOnIdle { vm.showAccountForTest(Account("me@example.com", "Me", "x")) }
+        compose.onNodeWithText("Subject 2").performTouchInput { swipeLeft() }
+
+        compose.runOnIdle { assertEquals("Archived", vm.undoOffer?.text) }
+        compose.onNodeWithText("Subject 2").assertDoesNotExist()
+
+        compose.runOnIdle { vm.undoPendingChange() }
+        compose.onNodeWithText("Subject 2").assertIsDisplayed()
+        compose.onNodeWithText("Subject 2").performTouchInput { longClick() }
+        compose.runOnIdle { assertEquals(setOf(2L), vm.selection) }
+    }
+
+    @Test
+    fun linksInPlainTextLeaveOutBracketsAndPunctuation() {
+        assertEquals(
+            """<div class="plain">See &lt;<a href="https://example.com/a?b=1&amp;c=2">https://example.com/a?b=1&amp;c=2</a>&gt;.</div>""",
+            plainTextToHtml("See <https://example.com/a?b=1&c=2>."),
+        )
     }
 
     @Test
