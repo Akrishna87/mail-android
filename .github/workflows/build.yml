@@ -7,13 +7,15 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     # Releases go out only after the emulator UI tests pass.
     needs: ui-test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # To publish the release.
     env:
       HAS_SIGNING_KEY: ${{ secrets.SIGNING_KEYSTORE_BASE64 != '' }}
     steps:
