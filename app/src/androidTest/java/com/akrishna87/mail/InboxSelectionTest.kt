@@ -57,6 +57,21 @@ class InboxSelectionTest {
     }
 
     @Test
+    fun remoteImagesWaitForATap() {
+        val vm = MailViewModel(ApplicationProvider.getApplicationContext<Application>())
+        vm.showEmailForTest(
+            MessageDetail(
+                uid = 1, from = "Shop", fromAddress = "shop@example.com", to = emptyList(), cc = emptyList(), subject = "Sale", date = null,
+                html = "<p>Hello</p><img src=\"https://example.com/a.png\">", text = "Hello", messageId = null, references = null,
+            ),
+        )
+        compose.setContent { MaterialTheme { MailApp(vm) } }
+
+        compose.onNodeWithText("Show images").performClick()
+        compose.onNodeWithText("Show images").assertDoesNotExist()
+    }
+
+    @Test
     fun searchScreenOffersVoiceSearch() {
         val vm = MailViewModel(ApplicationProvider.getApplicationContext<Application>())
         vm.showMessagesForTest(listOf(MessageSummary(uid = 1, from = "Sender", subject = "Subject", date = null, seen = false)))

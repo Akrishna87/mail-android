@@ -21,6 +21,10 @@ fun cleanPreview(text: String): String {
     return s.replace(Regex("\\s+"), " ").trim().take(160)
 }
 
+/** Whether an email shows images from the web, which would tell the sender when it is opened. */
+fun hasRemoteImages(html: String): Boolean = REMOTE_IMAGE.containsMatchIn(html)
+
+private val REMOTE_IMAGE = Regex("""(?i)\b(src|srcset|background)\s*=\s*["']?\s*https://|\burl\(\s*["']?\s*https://""")
 private const val OBJECT_REPLACEMENT = "\uFFFC"
 private val CSS_RULE = Regex("""[\w\s.#:,>*\[\]="'-]{0,80}\{[^{}:]*:[^{}]*\}""")
 private val SEPARATOR = Regex("""([*=_~#-])\1{3,}""")

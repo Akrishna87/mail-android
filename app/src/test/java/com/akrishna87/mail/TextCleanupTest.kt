@@ -47,6 +47,13 @@ class TextCleanupTest {
     }
 
     @Test
+    fun findsImagesFromTheWebButNotEmbeddedOnes() {
+        assertTrue(hasRemoteImages("<img width=1 src=\"https://track.example.com/o.gif\">"))
+        assertTrue(hasRemoteImages("<td style=\"background:url('https://example.com/bg.png')\">"))
+        assertFalse(hasRemoteImages("<img src=\"data:image/png;base64,AAAA\"> <a href=\"https://example.com\">Shop</a>"))
+    }
+
+    @Test
     fun detectsCommonMarkup() {
         assertTrue(looksLikeHtml("<div class=\"x\">hi</div>"))
         assertTrue(looksLikeHtml("Hello<br>world"))

@@ -690,6 +690,12 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     @VisibleForTesting
+    internal fun showEmailForTest(m: MessageDetail) {
+        message = m
+        screen = Screen.Reader(m.uid)
+    }
+
+    @VisibleForTesting
     internal fun showFoldersForTest(list: List<MailFolder>) {
         folders = list
     }

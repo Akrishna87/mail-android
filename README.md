@@ -38,6 +38,7 @@ The password stays encrypted on your phone. To revoke it, delete it on the same 
 **Reading**
 - Opens instantly: the newest 50 emails are downloaded ahead and kept on the phone
 - Wide emails are narrowed to the screen at normal text size; embedded images show
+- Images from the web stay hidden until you tap **Show images**, so senders can't see that you opened an email
 - Attachments open in other apps
 - Archive, Delete, Mark unread, Snooze, Move to and Label as; Reply, Reply all and Forward
 

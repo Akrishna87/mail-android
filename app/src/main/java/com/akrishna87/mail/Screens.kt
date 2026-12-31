@@ -1361,7 +1361,20 @@ private fun ReaderScreen(vm: MailViewModel, uid: Long, snackbar: SnackbarHostSta
                     onAttachment = { vm.openAttachment(m, it) },
                 )
             }
-            key(uid) { EmailBody(m, onScrolled = { scrolled = it }) }
+            var showImages by remember(uid) { mutableStateOf(false) }
+            val imagesHidden = remember(m) { hasRemoteImages(m.html.orEmpty()) } && !showImages
+            if (imagesHidden) {
+                Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Images are hidden so the sender can't see you opened this",
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    TextButton(onClick = { showImages = true; scrolled = false }) { Text("Show images") }
+                }
+            }
+            key(uid, showImages) { EmailBody(m, showImages, onScrolled = { scrolled = it }) }
         }
     }
 }
@@ -1492,7 +1505,7 @@ private fun DetailLine(label: String, value: String) {
 
 /** Shows the message with JavaScript off; links open in the phone's browser. */
 @Composable
-private fun EmailBody(m: MessageDetail, onScrolled: (Boolean) -> Unit) {
+private fun EmailBody(m: MessageDetail, showImages: Boolean, onScrolled: (Boolean) -> Unit) {
     val dark = isSystemInDarkTheme()
     // Matches the page background in emailDocument, so there is no flash while it loads.
     val background = if (m.html == null && dark) Color(0xFF1B1B1F) else Color.White
@@ -1504,6 +1517,7 @@ private fun EmailBody(m: MessageDetail, onScrolled: (Boolean) -> Unit) {
                 settings.javaScriptEnabled = false
                 settings.allowFileAccess = false
                 settings.allowContentAccess = false
+                settings.blockNetworkLoads = !showImages // Embedded images still show: they need no network.
                 // Phone-width layout; wider emails are zoomed out to fit, like Gmail. This needs the
                 // viewport meta in emailDocument to leave out initial-scale, which would pin the zoom at 100%.
                 settings.useWideViewPort = true
